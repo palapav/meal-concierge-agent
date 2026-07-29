@@ -143,13 +143,12 @@ class EvaluatorSuite:
             return 0.0
 
     def eval_terraform_iac_config(self) -> float:
-        """Evaluates existence and completeness of Terraform IaC configurations."""
+        """Evaluates existence and completeness of Terraform IaC configurations in terraform/ folder."""
         base_dir = os.path.dirname(os.path.abspath(__file__))
-        root_tf = os.path.exists(os.path.join(base_dir, "main.tf"))
-        dir_tf = os.path.exists(os.path.join(base_dir, "terraform", "main.tf"))
-        if root_tf and dir_tf:
-            return 1.0
-        return 0.0
+        tf_dir = os.path.join(base_dir, "terraform")
+        required_files = ["main.tf", "variables.tf", "outputs.tf", "providers.tf"]
+        all_present = all(os.path.exists(os.path.join(tf_dir, f)) for f in required_files)
+        return 1.0 if all_present else 0.0
 
 
 def main():
