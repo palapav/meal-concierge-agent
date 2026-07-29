@@ -1,3 +1,9 @@
 google-adk>=2.2.0
 pytest
 pytest-asyncio
+pydantic
+sqlalchemy
+aiosqlite
+opentelemetry-api
+opentelemetry-sdk
+python-dotenv

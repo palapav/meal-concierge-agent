@@ -1,1 +1,9 @@
-{}
+{
+  "name": "TestUser",
+  "preferences": [
+    "vegan"
+  ],
+  "allergies": [
+    "dairy"
+  ]
+}

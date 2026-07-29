@@ -1,0 +1,16 @@
+version: '3.8'
+
+services:
+  meal-concierge-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: meal_concierge_agent
+    environment:
+      - ENVIRONMENT=development
+      - DATABASE_URL=sqlite+aiosqlite:///app/meal_concierge_sessions.db
+    volumes:
+      - .:/app
+    ports:
+      - "8080:8080"
+    restart: unless-stopped

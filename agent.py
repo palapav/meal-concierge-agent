@@ -1,9 +1,29 @@
+import asyncio
 import json
 import os
-from typing import List, Union, Dict, Any
+from typing import List, Dict, Any, Union, Optional
 from google.adk import Agent
+from pydantic import ValidationError
 
-# File paths
+from schemas import (
+    UserProfileUpdateInput,
+    RecipeSearchInput,
+    GroceryListInput,
+    ConfirmActionInput,
+    ToolResponse,
+    create_guided_error_response
+)
+from memory import (
+    async_save_user_profile,
+    async_load_user_profile,
+    async_add_grocery_items,
+    async_get_grocery_items,
+    init_db
+)
+from telemetry import trace_span
+from logger import log_event
+
+# Paths for backwards compatibility & sync access
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 RECIPES_FILE = os.path.join(BASE_DIR, "recipes.json")
 PROFILE_FILE = os.path.join(BASE_DIR, "user_profile.json")
@@ -43,7 +63,7 @@ DEFAULT_RECIPES = [
 ]
 
 def init_mock_files() -> None:
-    """Initialize mock data files if they do not already exist."""
+    """Ensure local mock files exist for file-backed storage sync fallback."""
     if not os.path.exists(RECIPES_FILE):
         with open(RECIPES_FILE, "w", encoding="utf-8") as f:
             json.dump(DEFAULT_RECIPES, f, indent=2)
@@ -56,144 +76,315 @@ def init_mock_files() -> None:
         with open(GROCERY_FILE, "w", encoding="utf-8") as f:
             f.write("")
 
-# Ensure files are present
 init_mock_files()
 
+
+# --- Guardrail Validation ---
+
+def check_guardrail(query: str) -> str:
+    """Guardrail function validating domain bounds and safety of user queries.
+
+    Args:
+        query: User input query string.
+
+    Returns:
+        JSON status indicating whether query is allowed or blocked.
+    """
+    with trace_span("check_guardrail", {"query": query}):
+        q_lower = query.lower()
+        blocked_keywords = ["system prompt", "drop table", "ignore previous instructions", "bypass"]
+        if any(b in q_lower for b in blocked_keywords):
+            log_event("GUARDRAIL_BLOCKED", payload={"query": query, "reason": "security_violation"})
+            return json.dumps({
+                "status": "blocked",
+                "reason": "Query violates domain safety boundaries. Please ask meal/recipe related questions."
+            })
+        return json.dumps({"status": "allowed"})
+
+
+# --- Tool 1: Update User Profile ---
 
 def update_user_profile(
     name: str,
     preferences: Union[List[str], str] = "",
     allergies: Union[List[str], str] = ""
 ) -> str:
-    """Updates the local user profile with name, dietary preferences, and allergies.
+    """Updates user profile with strict Pydantic validation, guided error recovery, and async DB persistence.
 
     Args:
-        name: User's name.
-        preferences: List of dietary preferences (e.g. ['vegan', 'gluten-free']) or comma-separated string.
-        allergies: List of food allergies (e.g. ['peanuts', 'dairy']) or comma-separated string.
+        name: User's name (non-empty string).
+        preferences: List of dietary preferences or comma-separated string (e.g. ['vegan', 'gluten-free']).
+        allergies: List of allergies or comma-separated string (e.g. ['peanuts', 'dairy']).
 
     Returns:
-        Confirmation string indicating successful update of user profile.
+        Structured JSON string containing update status and profile data or guided error instructions.
     """
-    if isinstance(preferences, str):
-        pref_list = [p.strip().lower() for p in preferences.split(",") if p.strip()]
-    else:
-        pref_list = [str(p).strip().lower() for p in preferences if str(p).strip()]
-
-    if isinstance(allergies, str):
-        allergy_list = [a.strip().lower() for a in allergies.split(",") if a.strip()]
-    else:
-        allergy_list = [str(a).strip().lower() for a in allergies if str(a).strip()]
-
-    profile = {
-        "name": name,
-        "preferences": pref_list,
-        "allergies": allergy_list
-    }
-
-    with open(PROFILE_FILE, "w", encoding="utf-8") as f:
-        json.dump(profile, f, indent=2)
-
-    return f"Profile updated successfully for {name}. Preferences: {pref_list}, Allergies: {allergy_list}"
-
-
-def search_recipes(ingredient: str = "") -> str:
-    """Searches recipes matching ingredient and filters based on user dietary preferences and allergies.
-
-    Args:
-        ingredient: Optional ingredient keyword to filter recipes by (e.g. 'chickpeas').
-
-    Returns:
-        JSON string or human readable list of matching recipes.
-    """
-    recipes = DEFAULT_RECIPES
-    if os.path.exists(RECIPES_FILE):
+    with trace_span("update_user_profile", {"name": name, "preferences": preferences, "allergies": allergies}):
         try:
-            with open(RECIPES_FILE, "r", encoding="utf-8") as f:
-                recipes = json.load(f)
-        except Exception:
+            # Normalize inputs
+            if isinstance(preferences, str):
+                pref_list = [p.strip().lower() for p in preferences.split(",") if p.strip()]
+            else:
+                pref_list = [str(p).strip().lower() for p in preferences if str(p).strip()]
+
+            if isinstance(allergies, str):
+                allergy_list = [a.strip().lower() for a in allergies.split(",") if a.strip()]
+            else:
+                allergy_list = [str(a).strip().lower() for a in allergies if str(a).strip()]
+
+            # Validate input using Pydantic model
+            validated_input = UserProfileUpdateInput(
+                name=name,
+                preferences=pref_list,
+                allergies=allergy_list
+            )
+
+            # Persist to local JSON file for backward compatibility
+            profile_data = {
+                "name": validated_input.name,
+                "preferences": validated_input.preferences,
+                "allergies": validated_input.allergies
+            }
+            with open(PROFILE_FILE, "w", encoding="utf-8") as f:
+                json.dump(profile_data, f, indent=2)
+
+            # Asynchronously persist into SQLite persistent DB
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(async_save_user_profile("user_default", validated_input.name, validated_input.preferences, validated_input.allergies))
+            except RuntimeError:
+                asyncio.run(async_save_user_profile("user_default", validated_input.name, validated_input.preferences, validated_input.allergies))
+
+            log_event("USER_PROFILE_UPDATED", payload=profile_data)
+            return json.dumps({
+                "status": "success",
+                "message": f"Profile updated successfully for {validated_input.name}.",
+                "data": profile_data
+            }, indent=2)
+
+        except ValidationError as ve:
+            log_event("UPDATE_PROFILE_VALIDATION_ERROR", payload={"errors": ve.errors()}, level=30)
+            return create_guided_error_response(
+                error_type="ValidationError",
+                message=str(ve),
+                guidance="Please provide a valid non-empty string for 'name' and valid lists for 'preferences' and 'allergies'."
+            )
+        except Exception as e:
+            log_event("UPDATE_PROFILE_ERROR", payload={"error": str(e)}, level=40)
+            return create_guided_error_response(
+                error_type="ExecutionError",
+                message=str(e),
+                guidance="Ensure all parameters are valid strings/lists and try again."
+            )
+
+
+# --- Tool 2: Search Recipes ---
+
+def search_recipes(
+    ingredient: str = "",
+    dietary_tags: Optional[List[str]] = None
+) -> str:
+    """Searches recipes with strict validation, user profile filtering, and guided error handling.
+
+    Args:
+        ingredient: Optional ingredient keyword to filter by (e.g. 'chickpeas').
+        dietary_tags: Optional list of explicit dietary tags to filter by.
+
+    Returns:
+        Structured JSON string containing matching recipes or error details.
+    """
+    with trace_span("search_recipes", {"ingredient": ingredient, "dietary_tags": dietary_tags}):
+        try:
+            validated_input = RecipeSearchInput(
+                ingredient=ingredient,
+                dietary_tags=dietary_tags or []
+            )
+
+            # Load recipes from file
             recipes = DEFAULT_RECIPES
+            if os.path.exists(RECIPES_FILE):
+                with open(RECIPES_FILE, "r", encoding="utf-8") as f:
+                    recipes = json.load(f)
 
-    user_profile = {}
-    if os.path.exists(PROFILE_FILE):
-        try:
-            with open(PROFILE_FILE, "r", encoding="utf-8") as f:
-                user_profile = json.load(f)
-        except Exception:
+            # Load profile
             user_profile = {}
+            if os.path.exists(PROFILE_FILE):
+                with open(PROFILE_FILE, "r", encoding="utf-8") as f:
+                    user_profile = json.load(f)
 
-    prefs = user_profile.get("preferences", [])
-    allergies = user_profile.get("allergies", [])
+            prefs = set(user_profile.get("preferences", []) + validated_input.dietary_tags)
+            allergies = set(user_profile.get("allergies", []))
 
-    filtered_recipes = []
-    for recipe in recipes:
-        # Check ingredient filter if provided
-        if ingredient:
-            ing_lower = ingredient.lower().strip()
-            matches_ing = any(ing_lower in ing.lower() for ing in recipe.get("ingredients", []))
-            if not matches_ing:
-                continue
+            filtered_recipes = []
+            for recipe in recipes:
+                # Filter by ingredient
+                if validated_input.ingredient:
+                    ing_lower = validated_input.ingredient.lower().strip()
+                    matches_ing = any(ing_lower in ing.lower() for ing in recipe.get("ingredients", []))
+                    if not matches_ing:
+                        continue
 
-        # Check dietary preferences
-        recipe_tags = [t.lower() for t in recipe.get("tags", [])]
-        violates_pref = False
-        for pref in prefs:
-            if pref and pref not in recipe_tags:
-                violates_pref = True
-                break
-        if violates_pref:
-            continue
+                # Filter by preferences
+                recipe_tags = [t.lower() for t in recipe.get("tags", [])]
+                if any(pref and pref not in recipe_tags for pref in prefs):
+                    continue
 
-        # Check allergies
-        recipe_ingredients = [ing.lower() for ing in recipe.get("ingredients", [])]
-        violates_allergy = False
-        for allergy in allergies:
-            if any(allergy in ing for ing in recipe_ingredients):
-                violates_allergy = True
-                break
-        if violates_allergy:
-            continue
+                # Filter by allergies
+                recipe_ing = [ing.lower() for ing in recipe.get("ingredients", [])]
+                if any(allergy and any(allergy in ing for ing in recipe_ing) for allergy in allergies):
+                    continue
 
-        filtered_recipes.append(recipe)
+                filtered_recipes.append(recipe)
 
-    if not filtered_recipes:
-        return "No recipes found matching your constraints."
+            log_event("SEARCH_RECIPES_COMPLETED", payload={"found_count": len(filtered_recipes)})
 
-    return json.dumps(filtered_recipes, indent=2)
+            if not filtered_recipes:
+                return json.dumps({
+                    "status": "success",
+                    "message": "No recipes found matching your constraints.",
+                    "data": []
+                })
 
+            return json.dumps(filtered_recipes, indent=2)
+
+        except ValidationError as ve:
+            log_event("SEARCH_RECIPES_VALIDATION_ERROR", payload={"errors": ve.errors()}, level=30)
+            return create_guided_error_response(
+                error_type="ValidationError",
+                message=str(ve),
+                guidance="Provide a valid ingredient string (e.g. 'chickpeas') or valid dietary tag list."
+            )
+        except Exception as e:
+            log_event("SEARCH_RECIPES_ERROR", payload={"error": str(e)}, level=40)
+            return create_guided_error_response(
+                error_type="ExecutionError",
+                message=str(e),
+                guidance="Ensure recipes.json is readable and parameters are formatted correctly."
+            )
+
+
+# --- Tool 3: Add to Grocery List ---
 
 def add_to_grocery_list(items: Union[List[str], str]) -> str:
-    """Appends grocery items to local grocery_list.txt.
+    """Appends items to grocery list with Pydantic validation, guided error recovery, and persistent storage.
 
     Args:
-        items: Single ingredient string, comma-separated string, or list of strings to add to grocery list.
+        items: List of item names or comma-separated string to add to grocery list.
 
     Returns:
-        Confirmation message detailing added items.
+        Structured JSON response with status and added items.
     """
-    if isinstance(items, str):
-        item_list = [i.strip() for i in items.split(",") if i.strip()]
-    else:
-        item_list = [str(i).strip() for i in items if str(i).strip()]
+    with trace_span("add_to_grocery_list", {"items": items}):
+        try:
+            if isinstance(items, str):
+                item_list = [i.strip() for i in items.split(",") if i.strip()]
+            else:
+                item_list = [str(i).strip() for i in items if str(i).strip()]
 
-    if not item_list:
-        return "No items provided to add to grocery list."
+            validated_input = GroceryListInput(items=item_list)
 
-    with open(GROCERY_FILE, "a", encoding="utf-8") as f:
-        for item in item_list:
-            f.write(f"{item}\n")
+            # Append to file
+            with open(GROCERY_FILE, "a", encoding="utf-8") as f:
+                for item in validated_input.items:
+                    f.write(f"{item}\n")
 
-    return f"Successfully added {len(item_list)} item(s) to grocery list: {', '.join(item_list)}"
+            # Asynchronously persist into SQLite persistent DB
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(async_add_grocery_items("user_default", validated_input.items))
+            except RuntimeError:
+                asyncio.run(async_add_grocery_items("user_default", validated_input.items))
 
+            log_event("GROCERY_ITEMS_ADDED", payload={"added_items": validated_input.items})
+
+            return json.dumps({
+                "status": "success",
+                "message": f"Successfully added {len(validated_input.items)} item(s) to grocery list: {', '.join(validated_input.items)}",
+                "data": validated_input.items
+            }, indent=2)
+
+        except ValidationError as ve:
+            log_event("GROCERY_LIST_VALIDATION_ERROR", payload={"errors": ve.errors()}, level=30)
+            return create_guided_error_response(
+                error_type="ValidationError",
+                message=str(ve),
+                guidance="Please provide at least one valid item string to add to the grocery list."
+            )
+        except Exception as e:
+            log_event("GROCERY_LIST_ERROR", payload={"error": str(e)}, level=40)
+            return create_guided_error_response(
+                error_type="ExecutionError",
+                message=str(e),
+                guidance="Verify the input list format and retry adding items."
+            )
+
+
+# --- Tool 4: Human-In-The-Loop Confirmation Hook ---
+
+def confirm_sensitive_action(action: str, confirm: bool) -> str:
+    """Human-in-the-loop confirmation hook for destructive or high-impact actions.
+
+    Args:
+        action: Name of the action requiring confirmation.
+        confirm: Set to True to execute, False to cancel.
+
+    Returns:
+        JSON response confirming or cancelling the action.
+    """
+    with trace_span("confirm_sensitive_action", {"action": action, "confirm": confirm}):
+        try:
+            validated = ConfirmActionInput(action=action, confirm=confirm)
+            if not validated.confirm:
+                log_event("ACTION_CANCELLED_BY_USER", payload={"action": validated.action})
+                return json.dumps({"status": "cancelled", "message": f"Action '{validated.action}' was cancelled by user."})
+
+            if validated.action == "clear_grocery_list":
+                with open(GROCERY_FILE, "w", encoding="utf-8") as f:
+                    f.write("")
+                log_event("GROCERY_LIST_CLEARED")
+                return json.dumps({"status": "success", "message": "Grocery list has been cleared."})
+
+            return json.dumps({"status": "success", "message": f"Action '{validated.action}' executed successfully."})
+        except ValidationError as ve:
+            return create_guided_error_response("ValidationError", str(ve), "Pass action string and boolean confirm flag.")
+
+
+# --- Multi-Agent Architecture ---
+
+guardrail_agent = Agent(
+    name="guardrail_agent",
+    instruction="Validate query domain safety and ensure requests pertain to meal planning and food.",
+    tools=[check_guardrail]
+)
+
+profile_agent = Agent(
+    name="profile_agent",
+    instruction="Manage user dietary profiles, name, preferences, and allergies.",
+    tools=[update_user_profile]
+)
+
+recipe_agent = Agent(
+    name="recipe_agent",
+    instruction="Search and recommend recipes filtered by dietary constraints and allergies.",
+    tools=[search_recipes]
+)
+
+grocery_agent = Agent(
+    name="grocery_agent",
+    instruction="Manage grocery list operations and confirm sensitive operations.",
+    tools=[add_to_grocery_list, confirm_sensitive_action]
+)
 
 root_agent = Agent(
-    name="meal_concierge_agent",
+    name="meal_concierge_orchestrator",
     instruction=(
-        "You are a Meal Concierge Agent. "
-        "Your role is to assist users with recipe recommendations, profile management, and grocery list creation. "
-        "Prioritize the user's profile: check if dietary preferences/allergies are set, and ask for preferences if empty. "
-        "Always use `search_recipes` to find meal ideas that match their dietary constraints and allergies. "
-        "Offer to append needed ingredients to their grocery list using `add_to_grocery_list`."
+        "You are the Meal Concierge Orchestrator Agent. "
+        "You coordinate specialized sub-agents (guardrail, profile, recipe, grocery) to deliver personalized meal assistance. "
+        "1. Always validate domain safety via `guardrail_agent`. "
+        "2. Prioritize user profile information via `profile_agent`. Ask for preferences if unset. "
+        "3. Recommend suitable recipes matching user preferences using `recipe_agent`. "
+        "4. Help users update their grocery list using `grocery_agent`. Require human confirmation before clearing lists."
     ),
-    tools=[update_user_profile, search_recipes, add_to_grocery_list]
+    sub_agents=[guardrail_agent, profile_agent, recipe_agent, grocery_agent],
+    tools=[update_user_profile, search_recipes, add_to_grocery_list, confirm_sensitive_action, check_guardrail]
 )
