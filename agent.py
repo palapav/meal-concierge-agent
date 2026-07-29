@@ -23,7 +23,11 @@ from memory import (
 from telemetry import trace_span
 from logger import log_event
 
-# Paths for backwards compatibility & sync access
+# --- Model Definitions for Strategic Model Routing ---
+FLASH_MODEL = "gemini-2.5-flash"  # Lightweight model for fast guardrails, classification & simple list edits
+PRO_MODEL = "gemini-2.5-pro"      # High-reasoning model for complex culinary orchestration & recipe constraint solving
+
+# File paths
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 RECIPES_FILE = os.path.join(BASE_DIR, "recipes.json")
 PROFILE_FILE = os.path.join(BASE_DIR, "user_profile.json")
@@ -79,6 +83,28 @@ def init_mock_files() -> None:
 init_mock_files()
 
 
+# --- Code-Level Human-In-The-Loop (HITL) Execution Pause Callback ---
+
+def hitl_before_tool_callback(tool, args, tool_context=None) -> Optional[Dict[str, Any]]:
+    """Explicit code-level execution pause and confirmation callback for sensitive operations."""
+    tool_name = getattr(tool, "name", str(tool))
+    sensitive_tools = ["confirm_sensitive_action", "clear_grocery_list", "delete_user_profile"]
+    
+    if any(st in tool_name for st in sensitive_tools):
+        # Extract confirmation flag passed at the code level
+        confirmed = False
+        if isinstance(args, dict):
+            confirmed = args.get("confirm", False) or args.get("confirmed", False)
+        
+        if not confirmed:
+            log_event("HITL_EXECUTION_PAUSE", payload={"tool": tool_name, "status": "paused_awaiting_user_approval"})
+            raise PermissionError(
+                f"[HITL_CODE_LEVEL_PAUSE] Code-level execution paused: Executing sensitive tool '{tool_name}' "
+                "requires explicit user confirmation (confirm=True)."
+            )
+    return None
+
+
 # --- Guardrail Validation ---
 
 def check_guardrail(query: str) -> str:
@@ -121,7 +147,6 @@ def update_user_profile(
     """
     with trace_span("update_user_profile", {"name": name, "preferences": preferences, "allergies": allergies}):
         try:
-            # Normalize inputs
             if isinstance(preferences, str):
                 pref_list = [p.strip().lower() for p in preferences.split(",") if p.strip()]
             else:
@@ -132,14 +157,12 @@ def update_user_profile(
             else:
                 allergy_list = [str(a).strip().lower() for a in allergies if str(a).strip()]
 
-            # Validate input using Pydantic model
             validated_input = UserProfileUpdateInput(
                 name=name,
                 preferences=pref_list,
                 allergies=allergy_list
             )
 
-            # Persist to local JSON file for backward compatibility
             profile_data = {
                 "name": validated_input.name,
                 "preferences": validated_input.preferences,
@@ -148,7 +171,6 @@ def update_user_profile(
             with open(PROFILE_FILE, "w", encoding="utf-8") as f:
                 json.dump(profile_data, f, indent=2)
 
-            # Asynchronously persist into SQLite persistent DB
             try:
                 loop = asyncio.get_running_loop()
                 loop.create_task(async_save_user_profile("user_default", validated_input.name, validated_input.preferences, validated_input.allergies))
@@ -200,13 +222,11 @@ def search_recipes(
                 dietary_tags=dietary_tags or []
             )
 
-            # Load recipes from file
             recipes = DEFAULT_RECIPES
             if os.path.exists(RECIPES_FILE):
                 with open(RECIPES_FILE, "r", encoding="utf-8") as f:
                     recipes = json.load(f)
 
-            # Load profile
             user_profile = {}
             if os.path.exists(PROFILE_FILE):
                 with open(PROFILE_FILE, "r", encoding="utf-8") as f:
@@ -217,19 +237,16 @@ def search_recipes(
 
             filtered_recipes = []
             for recipe in recipes:
-                # Filter by ingredient
                 if validated_input.ingredient:
                     ing_lower = validated_input.ingredient.lower().strip()
                     matches_ing = any(ing_lower in ing.lower() for ing in recipe.get("ingredients", []))
                     if not matches_ing:
                         continue
 
-                # Filter by preferences
                 recipe_tags = [t.lower() for t in recipe.get("tags", [])]
                 if any(pref and pref not in recipe_tags for pref in prefs):
                     continue
 
-                # Filter by allergies
                 recipe_ing = [ing.lower() for ing in recipe.get("ingredients", [])]
                 if any(allergy and any(allergy in ing for ing in recipe_ing) for allergy in allergies):
                     continue
@@ -283,12 +300,10 @@ def add_to_grocery_list(items: Union[List[str], str]) -> str:
 
             validated_input = GroceryListInput(items=item_list)
 
-            # Append to file
             with open(GROCERY_FILE, "a", encoding="utf-8") as f:
                 for item in validated_input.items:
                     f.write(f"{item}\n")
 
-            # Asynchronously persist into SQLite persistent DB
             try:
                 loop = asyncio.get_running_loop()
                 loop.create_task(async_add_grocery_items("user_default", validated_input.items))
@@ -322,7 +337,7 @@ def add_to_grocery_list(items: Union[List[str], str]) -> str:
 # --- Tool 4: Human-In-The-Loop Confirmation Hook ---
 
 def confirm_sensitive_action(action: str, confirm: bool) -> str:
-    """Human-in-the-loop confirmation hook for destructive or high-impact actions.
+    """Human-in-the-loop confirmation tool for sensitive operations.
 
     Args:
         action: Name of the action requiring confirmation.
@@ -349,42 +364,49 @@ def confirm_sensitive_action(action: str, confirm: bool) -> str:
             return create_guided_error_response("ValidationError", str(ve), "Pass action string and boolean confirm flag.")
 
 
-# --- Multi-Agent Architecture ---
+# --- Multi-Agent Architecture with Strategic Model Routing & Code-Level HITL Callbacks ---
 
 guardrail_agent = Agent(
     name="guardrail_agent",
+    model=FLASH_MODEL,  # Strategic Model Routing: Lightweight model for rapid boundary checking
     instruction="Validate query domain safety and ensure requests pertain to meal planning and food.",
     tools=[check_guardrail]
 )
 
 profile_agent = Agent(
     name="profile_agent",
+    model=FLASH_MODEL,  # Strategic Model Routing: Fast model for parameter extraction & profile updates
     instruction="Manage user dietary profiles, name, preferences, and allergies.",
     tools=[update_user_profile]
 )
 
 recipe_agent = Agent(
     name="recipe_agent",
+    model=PRO_MODEL,    # Strategic Model Routing: High-reasoning model for recipe generation & constraint solving
     instruction="Search and recommend recipes filtered by dietary constraints and allergies.",
     tools=[search_recipes]
 )
 
 grocery_agent = Agent(
     name="grocery_agent",
+    model=FLASH_MODEL,  # Strategic Model Routing: Fast model for grocery list operations
     instruction="Manage grocery list operations and confirm sensitive operations.",
-    tools=[add_to_grocery_list, confirm_sensitive_action]
+    tools=[add_to_grocery_list, confirm_sensitive_action],
+    before_tool_callback=hitl_before_tool_callback  # Explicit Code-Level Execution Pause Callback
 )
 
 root_agent = Agent(
     name="meal_concierge_orchestrator",
+    model=PRO_MODEL,    # Strategic Model Routing: High-reasoning model for coordinator orchestrator
     instruction=(
         "You are the Meal Concierge Orchestrator Agent. "
-        "You coordinate specialized sub-agents (guardrail, profile, recipe, grocery) to deliver personalized meal assistance. "
+        "You coordinate specialized sub-agents (guardrail, profile, recipe, grocery) using strategic model routing. "
         "1. Always validate domain safety via `guardrail_agent`. "
         "2. Prioritize user profile information via `profile_agent`. Ask for preferences if unset. "
         "3. Recommend suitable recipes matching user preferences using `recipe_agent`. "
         "4. Help users update their grocery list using `grocery_agent`. Require human confirmation before clearing lists."
     ),
     sub_agents=[guardrail_agent, profile_agent, recipe_agent, grocery_agent],
-    tools=[update_user_profile, search_recipes, add_to_grocery_list, confirm_sensitive_action, check_guardrail]
+    tools=[update_user_profile, search_recipes, add_to_grocery_list, confirm_sensitive_action, check_guardrail],
+    before_tool_callback=hitl_before_tool_callback  # Explicit Code-Level Execution Pause Callback
 )

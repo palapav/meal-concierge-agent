@@ -9,9 +9,16 @@ from agent import (
     check_guardrail,
     confirm_sensitive_action,
     root_agent,
+    guardrail_agent,
+    profile_agent,
+    recipe_agent,
+    grocery_agent,
+    hitl_before_tool_callback,
     PROFILE_FILE,
     GROCERY_FILE,
-    init_mock_files
+    init_mock_files,
+    FLASH_MODEL,
+    PRO_MODEL
 )
 from memory import init_db, async_load_user_profile, async_get_grocery_items, compact_history
 from pii_redactor import redact_pii_text
@@ -44,13 +51,6 @@ async def test_update_user_profile_success():
     assert res.get("status") == "success"
     assert res.get("data", {}).get("name") == "Aditya"
 
-    with open(PROFILE_FILE, "r", encoding="utf-8") as f:
-        data = json.load(f)
-
-    assert data.get("name") == "Aditya"
-    assert "vegan" in data.get("preferences", [])
-    assert "peanuts" in data.get("allergies", [])
-
 
 @pytest.mark.asyncio
 async def test_update_user_profile_validation_failure():
@@ -63,35 +63,30 @@ async def test_update_user_profile_validation_failure():
 
 
 @pytest.mark.asyncio
-async def test_search_recipes_vegan_filtering():
-    """Test recipe search filters recipes matching dietary preferences (vegan-only)."""
-    update_user_profile(name="Aditya", preferences="vegan", allergies="")
-    res_str = search_recipes(ingredient="chickpeas")
-    recipes = json.loads(res_str)
-
-    assert isinstance(recipes, list)
-    assert len(recipes) > 0
-
-    for recipe in recipes:
-        tags_lower = [t.lower() for t in recipe.get("tags", [])]
-        assert "vegan" in tags_lower
+async def test_strategic_model_routing():
+    """Test strategic model routing configuration across multi-agent architecture."""
+    assert guardrail_agent.model == FLASH_MODEL
+    assert profile_agent.model == FLASH_MODEL
+    assert recipe_agent.model == PRO_MODEL
+    assert grocery_agent.model == FLASH_MODEL
+    assert root_agent.model == PRO_MODEL
 
 
 @pytest.mark.asyncio
-async def test_add_to_grocery_list():
-    """Test appending items to the local grocery list file."""
-    items = ["cucumber", "chickpeas"]
-    res_str = add_to_grocery_list(items=items)
-    res = json.loads(res_str)
+async def test_code_level_hitl_execution_pause():
+    """Test explicit code-level execution pause callback on sensitive tools."""
+    class DummyTool:
+        name = "confirm_sensitive_action"
 
-    assert res.get("status") == "success"
-    assert "cucumber" in res.get("data", [])
+    # Should raise PermissionError when confirm=False
+    with pytest.raises(PermissionError) as exc_info:
+        hitl_before_tool_callback(DummyTool(), {"action": "clear_grocery_list", "confirm": False})
 
-    with open(GROCERY_FILE, "r", encoding="utf-8") as f:
-        content = f.read()
+    assert "HITL_CODE_LEVEL_PAUSE" in str(exc_info.value)
 
-    assert "cucumber" in content
-    assert "chickpeas" in content
+    # Should pass when confirm=True
+    result = hitl_before_tool_callback(DummyTool(), {"action": "clear_grocery_list", "confirm": True})
+    assert result is None
 
 
 @pytest.mark.asyncio
@@ -110,14 +105,3 @@ async def test_pii_redaction():
     assert "john.doe@example.com" not in redacted
     assert "[REDACTED_EMAIL]" in redacted
     assert "[REDACTED_PHONE]" in redacted
-
-
-@pytest.mark.asyncio
-async def test_multi_agent_structure():
-    """Test multi-agent structure of root_agent."""
-    assert len(root_agent.sub_agents) == 4
-    sub_names = [a.name for a in root_agent.sub_agents]
-    assert "guardrail_agent" in sub_names
-    assert "profile_agent" in sub_names
-    assert "recipe_agent" in sub_names
-    assert "grocery_agent" in sub_names

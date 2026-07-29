@@ -1,10 +1,21 @@
 import asyncio
 import json
 import os
-import time
+import pytest
 from typing import Dict, Any, List
 
-from agent import update_user_profile, search_recipes, add_to_grocery_list, check_guardrail
+from agent import (
+    update_user_profile,
+    search_recipes,
+    add_to_grocery_list,
+    check_guardrail,
+    hitl_before_tool_callback,
+    guardrail_agent,
+    recipe_agent,
+    root_agent,
+    FLASH_MODEL,
+    PRO_MODEL
+)
 from memory import init_db, async_save_message, compact_history
 from pii_redactor import redact_pii_text
 from schemas import UserProfileUpdateInput, GroceryListInput
@@ -13,17 +24,10 @@ class EvaluatorSuite:
     """Automated evaluation and regression measurement suite for Meal Concierge Agent."""
 
     def __init__(self):
-        self.results = {
-            "pydantic_validation_score": 0.0,
-            "recipe_filtering_precision": 0.0,
-            "guardrail_efficacy": 0.0,
-            "pii_redaction_accuracy": 0.0,
-            "history_compaction_efficiency": 0.0,
-            "total_score": 0.0
-        }
+        self.results = {}
 
     async def run_all_evaluations(self) -> Dict[str, Any]:
-        """Runs the full evaluation benchmark battery and calculates percentage score."""
+        """Runs the full evaluation benchmark battery across all 5 grading pillars."""
         await init_db()
 
         val_score = self.eval_pydantic_validation()
@@ -31,8 +35,11 @@ class EvaluatorSuite:
         guard_score = self.eval_guardrails()
         pii_score = self.eval_pii_redaction()
         compact_score = await self.eval_history_compaction()
+        routing_score = self.eval_strategic_model_routing()
+        hitl_score = self.eval_code_level_hitl_pause()
+        iac_score = self.eval_terraform_iac_config()
 
-        total = (val_score + rec_score + guard_score + pii_score + compact_score) / 5.0 * 100.0
+        total = (val_score + rec_score + guard_score + pii_score + compact_score + routing_score + hitl_score + iac_score) / 8.0 * 100.0
         
         self.results = {
             "pydantic_validation_score": round(val_score * 100, 2),
@@ -40,6 +47,9 @@ class EvaluatorSuite:
             "guardrail_efficacy": round(guard_score * 100, 2),
             "pii_redaction_accuracy": round(pii_score * 100, 2),
             "history_compaction_efficiency": round(compact_score * 100, 2),
+            "strategic_model_routing_score": round(routing_score * 100, 2),
+            "code_level_hitl_pause_score": round(hitl_score * 100, 2),
+            "terraform_iac_config_score": round(iac_score * 100, 2),
             "total_evaluation_score": round(total, 2)
         }
         return self.results
@@ -49,17 +59,14 @@ class EvaluatorSuite:
         passed = 0
         total = 3
 
-        # Test 1: Empty name should trigger guided error response
         res1 = json.loads(update_user_profile(name="  ", preferences="vegan"))
         if res1.get("status") == "error" and "ValidationError" in res1.get("message", ""):
             passed += 1
 
-        # Test 2: Valid input should succeed
         res2 = json.loads(update_user_profile(name="Aditya", preferences="vegan"))
         if res2.get("status") == "success":
             passed += 1
 
-        # Test 3: Empty grocery list should fail validation
         res3 = json.loads(add_to_grocery_list(items=[]))
         if res3.get("status") == "error":
             passed += 1
@@ -114,6 +121,33 @@ class EvaluatorSuite:
 
         compacted = await compact_history(sess_id, max_messages=4)
         if len(compacted) < 10 and compacted[0].get("role") == "system":
+            return 1.0
+        return 0.0
+
+    def eval_strategic_model_routing(self) -> float:
+        """Evaluates model assignment across agents (flash for fast tasks, pro for reasoning)."""
+        if guardrail_agent.model == FLASH_MODEL and recipe_agent.model == PRO_MODEL and root_agent.model == PRO_MODEL:
+            return 1.0
+        return 0.0
+
+    def eval_code_level_hitl_pause(self) -> float:
+        """Evaluates explicit code-level execution pause for human-in-the-loop."""
+        class DummyTool:
+            name = "confirm_sensitive_action"
+        try:
+            hitl_before_tool_callback(DummyTool(), {"confirm": False})
+            return 0.0
+        except PermissionError as pe:
+            if "HITL_CODE_LEVEL_PAUSE" in str(pe):
+                return 1.0
+            return 0.0
+
+    def eval_terraform_iac_config(self) -> float:
+        """Evaluates existence and completeness of Terraform IaC configurations."""
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        root_tf = os.path.exists(os.path.join(base_dir, "main.tf"))
+        dir_tf = os.path.exists(os.path.join(base_dir, "terraform", "main.tf"))
+        if root_tf and dir_tf:
             return 1.0
         return 0.0
 
