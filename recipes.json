@@ -1,0 +1,32 @@
+[
+  {
+    "id": 1,
+    "name": "Chickpea Salad",
+    "ingredients": ["chickpeas", "cucumber", "olive oil", "lemon juice", "salt"],
+    "tags": ["vegan", "vegetarian", "gluten-free"]
+  },
+  {
+    "id": 2,
+    "name": "Tofu Vegetable Stir Fry",
+    "ingredients": ["tofu", "broccoli", "bell pepper", "soy sauce", "rice"],
+    "tags": ["vegan", "vegetarian", "gluten-free"]
+  },
+  {
+    "id": 3,
+    "name": "Avocado Toast",
+    "ingredients": ["avocado", "whole wheat bread", "olive oil", "red pepper flakes"],
+    "tags": ["vegan", "vegetarian"]
+  },
+  {
+    "id": 4,
+    "name": "Greek Salad",
+    "ingredients": ["cucumber", "tomatoes", "feta cheese", "olives", "olive oil"],
+    "tags": ["vegetarian", "gluten-free"]
+  },
+  {
+    "id": 5,
+    "name": "Grilled Chicken with Rice",
+    "ingredients": ["chicken breast", "brown rice", "broccoli", "olive oil"],
+    "tags": ["gluten-free", "non-vegetarian"]
+  }
+]
